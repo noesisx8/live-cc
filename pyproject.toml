@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "live-cc"
+version = "0.1.0"
+description = "Portable real-time desktop audio & microphone speech transcription and English translation overlay"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "faster-whisper>=1.2.1,<2.0.0",
+    "numpy>=1.26.0,<3.0.0",
+]
+
+[project.optional-dependencies]
+cuda = [
+    "nvidia-cublas-cu12>=12.4,<13.0",
+    "nvidia-cudnn-cu12>=9.1,<10.0",
+]
+sounddevice = [
+    "sounddevice>=0.4.6,<1.0.0",
+]
+dev = [
+    "pytest>=8.0.0,<10.0.0",
+    "pip-audit>=2.7.0,<3.0.0",
+]
+
+[project.scripts]
+live-cc = "live_cc.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/live_cc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
