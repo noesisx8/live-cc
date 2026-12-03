@@ -10,7 +10,7 @@ from typing import Any
 
 AVAILABLE_MODELS = ("tiny", "base", "small", "medium", "large-v3")
 AVAILABLE_MODES = ("auto_translate", "direct_en", "transcribe")
-AVAILABLE_DEVICES = ("auto", "cuda", "cpu")
+AVAILABLE_DEVICES = ("auto", "cuda", "mps", "cpu")
 
 # Curated common streamer / spoken languages (code -> display label).
 # `auto` lets Whisper detect the language automatically per utterance.

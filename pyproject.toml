@@ -9,10 +9,39 @@ description = "Portable real-time desktop audio & microphone speech transcriptio
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+authors = [{ name = "Will Tyler" }]
+keywords = [
+    "whisper",
+    "faster-whisper",
+    "captions",
+    "subtitles",
+    "translation",
+    "speech-to-text",
+    "accessibility",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
 dependencies = [
     "faster-whisper>=1.2.1,<2.0.0",
     "numpy>=1.26.0,<3.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/noesisx8/live-cc"
+Repository = "https://github.com/noesisx8/live-cc"
+Issues = "https://github.com/noesisx8/live-cc/issues"
 
 [project.optional-dependencies]
 cuda = [

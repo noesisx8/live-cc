@@ -377,6 +377,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     try:
         app.run()
+    except KeyboardInterrupt:
+        pass
     finally:
         controller.stop()
         save_config(config, paths.config_file)

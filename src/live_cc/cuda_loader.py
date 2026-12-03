@@ -6,6 +6,7 @@ import ctypes
 import glob
 import importlib.util
 import os
+import sys
 from typing import Iterable
 
 _LOADED = False
@@ -25,7 +26,8 @@ def preload_nvidia_libs(packages: Iterable[str] = _NVIDIA_SUBPACKAGES) -> list[s
     system-wide CUDA toolkit packages or manual `LD_LIBRARY_PATH` exports.
     """
     global _LOADED
-    if _LOADED:
+    if _LOADED or sys.platform == "darwin":
+        _LOADED = True
         return []
 
     loaded: list[str] = []
@@ -54,6 +56,8 @@ def preload_nvidia_libs(packages: Iterable[str] = _NVIDIA_SUBPACKAGES) -> list[s
 
 def has_cuda_runtime() -> bool:
     """Return True if CTranslate2 sees >=1 CUDA device and cuBLAS/cuDNN can load."""
+    if sys.platform == "darwin":
+        return False
     preload_nvidia_libs()
     try:
         import ctranslate2
@@ -78,3 +82,15 @@ def has_cuda_runtime() -> bool:
         except OSError:
             continue
     return False
+
+
+def has_mps_runtime() -> bool:
+    """Return True if running on macOS and CTranslate2 supports the Metal (MPS) backend."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctranslate2
+
+        return bool(ctranslate2.get_supported_compute_types("mps"))
+    except Exception:
+        return False

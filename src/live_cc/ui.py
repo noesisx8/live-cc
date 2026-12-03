@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import queue
+import signal
+import sys
+import threading
 import time
 import tkinter as tk
 from dataclasses import dataclass
@@ -27,6 +30,8 @@ from live_cc.config import (
     save_config,
 )
 from live_cc.engine import CaptionResult
+
+_UI_FONT = "Helvetica Neue" if sys.platform == "darwin" else "DejaVu Sans"
 
 _MODE_LABELS: tuple[tuple[str, str], ...] = (
     ("auto_translate", "Translate -> EN (+ Original)"),
@@ -83,7 +88,8 @@ class LiveCCWindow:
         try:
             self.root.geometry(self.config.window_geometry)
         except tk.TclError:
-            self.root.geometry("760x360+120+620")
+            self.root.geometry("760x360+120+220")
+        self._clamp_geometry_to_screen()
 
         self._apply_window_attributes()
         self._configure_styles()
@@ -93,11 +99,32 @@ class LiveCCWindow:
         if self.config.compact_mode:
             self._apply_compact_mode(True)
 
+        self._closing = False
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._install_signal_handlers()
         self.root.after(40, self._poll_events)
 
         if self.autostart:
             self.root.after(200, self._toggle_start_stop)
+
+    def _clamp_geometry_to_screen(self) -> None:
+        """Keep the window inside the current display (e.g. when moving from desktop to laptop)."""
+        self.root.update_idletasks()
+        sw = max(420, self.root.winfo_screenwidth())
+        sh = max(240, self.root.winfo_screenheight())
+        w = min(max(420, self.root.winfo_reqwidth() if self.root.winfo_width() <= 1 else self.root.winfo_width()), sw - 20)
+        h = min(max(180, self.root.winfo_reqheight() if self.root.winfo_height() <= 1 else self.root.winfo_height()), sh - 60)
+        geom = self.config.window_geometry
+        # Parse WxH+X+Y when available to preserve preferred size.
+        if "x" in geom:
+            size_part = geom.split("+", 1)[0].split("-", 1)[0]
+            parts = size_part.split("x")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                w = min(max(420, int(parts[0])), sw - 20)
+                h = min(max(180, int(parts[1])), sh - 60)
+        x = max(0, min(self.root.winfo_x(), sw - w))
+        y = max(24 if sys.platform == "darwin" else 0, min(self.root.winfo_y(), sh - h))
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def _apply_window_attributes(self) -> None:
         try:
@@ -132,6 +159,47 @@ class LiveCCWindow:
             selectforeground=[("readonly", self.TEXT_PRIMARY)],
         )
 
+        # Custom clam button styles ensure consistent dark/accent colors on macOS Aqua & Linux.
+        button_specs = (
+            ("Dark.TButton", "#1e2533", "#283142", self.TEXT_PRIMARY, (_UI_FONT, 8), (7, 3)),
+            ("DarkBold.TButton", "#1e2533", "#283142", self.TEXT_PRIMARY, (_UI_FONT, 8, "bold"), (7, 3)),
+            ("Muted.TButton", "#1e2533", "#283142", self.TEXT_ORIG, (_UI_FONT, 8), (7, 3)),
+            ("Start.TButton", self.ACCENT_BLUE, "#1d4ed8", "#ffffff", (_UI_FONT, 9, "bold"), (10, 3)),
+            ("Stop.TButton", self.ACCENT_RED, "#b91c1c", "#ffffff", (_UI_FONT, 9, "bold"), (10, 3)),
+            ("ToggleOn.TButton", "#0f766e", "#0d9488", "#ffffff", (_UI_FONT, 8, "bold"), (7, 3)),
+            ("ToggleOff.TButton", "#1e2533", "#283142", self.TEXT_PRIMARY, (_UI_FONT, 8, "bold"), (7, 3)),
+        )
+        for name, bg, active_bg, fg, font, pad in button_specs:
+            style.configure(
+                name,
+                background=bg,
+                foreground=fg,
+                borderwidth=0,
+                focusthickness=0,
+                padding=pad,
+                font=font,
+                relief="flat",
+            )
+            style.map(
+                name,
+                background=[("active", active_bg), ("pressed", active_bg)],
+                foreground=[("active", fg), ("pressed", fg)],
+            )
+
+        style.configure(
+            "Dark.TCheckbutton",
+            background=self.PANEL_BG,
+            foreground=self.TEXT_PRIMARY,
+            indicatorcolor="#1e2533",
+            font=(_UI_FONT, 8),
+        )
+        style.map(
+            "Dark.TCheckbutton",
+            background=[("active", self.PANEL_BG)],
+            foreground=[("active", self.TEXT_PRIMARY)],
+            indicatorcolor=[("selected", self.ACCENT_BLUE)],
+        )
+
     def _build_ui(self) -> None:
         # --- Header / Draggable Toolbar ---
         self.header = tk.Frame(self.root, bg=self.HEADER_BG, padx=10, pady=6)
@@ -145,7 +213,7 @@ class LiveCCWindow:
             text="●",
             bg=self.HEADER_BG,
             fg=self.TEXT_MUTED,
-            font=("DejaVu Sans", 11, "bold"),
+            font=(_UI_FONT, 11, "bold"),
         )
         self.status_dot.pack(side=tk.LEFT, padx=(0, 6))
         self.status_dot.bind("<ButtonPress-1>", self._start_drag)
@@ -157,7 +225,7 @@ class LiveCCWindow:
             textvariable=self.status_var,
             bg=self.HEADER_BG,
             fg=self.TEXT_ORIG,
-            font=("DejaVu Sans", 9),
+            font=(_UI_FONT, 9),
             anchor="w",
         )
         self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -176,75 +244,42 @@ class LiveCCWindow:
         self.level_canvas.pack(side=tk.LEFT, padx=(6, 10))
         self.level_rect = self.level_canvas.create_rectangle(0, 0, 0, 10, fill=self.ACCENT_GREEN, width=0)
 
-        self.start_btn = tk.Button(
+        self.start_btn = ttk.Button(
             self.header,
             text="▶ Start",
             command=self._toggle_start_stop,
-            bg=self.ACCENT_BLUE,
-            fg="#ffffff",
-            activebackground="#1d4ed8",
-            activeforeground="#ffffff",
-            relief=tk.FLAT,
-            padx=10,
-            pady=2,
-            font=("DejaVu Sans", 9, "bold"),
+            style="Start.TButton",
             cursor="hand2",
         )
         self.start_btn.pack(side=tk.LEFT, padx=(0, 6))
 
         self.pin_var = tk.BooleanVar(value=self.config.always_on_top)
-        self.pin_btn = tk.Checkbutton(
+        self.pin_btn = ttk.Button(
             self.header,
             text="Pin",
-            variable=self.pin_var,
-            command=self._on_pin_toggle,
-            indicatoron=False,
-            bg="#1e2533",
-            fg=self.TEXT_PRIMARY,
-            selectcolor="#0f766e",
-            activebackground="#283142",
-            activeforeground=self.TEXT_PRIMARY,
-            relief=tk.FLAT,
-            padx=7,
-            pady=2,
-            font=("DejaVu Sans", 8, "bold"),
+            command=self._toggle_pin_button,
+            style="ToggleOn.TButton" if self.config.always_on_top else "ToggleOff.TButton",
             cursor="hand2",
         )
         self.pin_btn.pack(side=tk.LEFT, padx=(0, 4))
 
         self.compact_var = tk.BooleanVar(value=self.config.compact_mode)
-        self.compact_btn = tk.Checkbutton(
+        self.compact_btn = ttk.Button(
             self.header,
             text="Overlay",
-            variable=self.compact_var,
-            command=self._on_compact_toggle,
-            indicatoron=False,
-            bg="#1e2533",
-            fg=self.TEXT_PRIMARY,
-            selectcolor="#0f766e",
-            activebackground="#283142",
-            activeforeground=self.TEXT_PRIMARY,
-            relief=tk.FLAT,
-            padx=7,
-            pady=2,
-            font=("DejaVu Sans", 8, "bold"),
+            command=self._toggle_compact_button,
+            style="ToggleOn.TButton" if self.config.compact_mode else "ToggleOff.TButton",
             cursor="hand2",
         )
         self.compact_btn.pack(side=tk.LEFT, padx=(0, 4))
 
         self.settings_visible = not self.config.compact_mode
-        self.gear_btn = tk.Button(
+        self.gear_btn = ttk.Button(
             self.header,
             text="⚙",
             command=self._toggle_settings_drawer,
-            bg="#1e2533",
-            fg=self.TEXT_PRIMARY,
-            activebackground="#283142",
-            activeforeground=self.TEXT_PRIMARY,
-            relief=tk.FLAT,
-            padx=7,
-            pady=2,
-            font=("DejaVu Sans", 9),
+            style="Dark.TButton",
+            width=3,
             cursor="hand2",
         )
         self.gear_btn.pack(side=tk.LEFT)
@@ -257,7 +292,7 @@ class LiveCCWindow:
         row1 = tk.Frame(self.controls_frame, bg=self.PANEL_BG)
         row1.pack(fill=tk.X, pady=(0, 6))
 
-        tk.Label(row1, text="Audio:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=("DejaVu Sans", 9)).pack(
+        tk.Label(row1, text="Audio:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=(_UI_FONT, 9)).pack(
             side=tk.LEFT, padx=(0, 4)
         )
         self.source_var = tk.StringVar()
@@ -267,19 +302,16 @@ class LiveCCWindow:
         self.source_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
         self.source_combo.bind("<<ComboboxSelected>>", self._on_source_changed)
 
-        tk.Button(
+        ttk.Button(
             row1,
             text="↻",
             command=self._refresh_sources,
-            bg="#1e2533",
-            fg=self.TEXT_PRIMARY,
-            relief=tk.FLAT,
-            padx=6,
-            font=("DejaVu Sans", 9),
+            style="Dark.TButton",
+            width=3,
             cursor="hand2",
         ).pack(side=tk.LEFT, padx=(0, 10))
 
-        tk.Label(row1, text="Stream Lang:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=("DejaVu Sans", 9)).pack(
+        tk.Label(row1, text="Stream Lang:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=(_UI_FONT, 9)).pack(
             side=tk.LEFT, padx=(0, 4)
         )
         self.lang_var = tk.StringVar()
@@ -294,7 +326,7 @@ class LiveCCWindow:
         row2 = tk.Frame(self.controls_frame, bg=self.PANEL_BG)
         row2.pack(fill=tk.X, pady=(0, 6))
 
-        tk.Label(row2, text="Mode:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=("DejaVu Sans", 9)).pack(
+        tk.Label(row2, text="Mode:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=(_UI_FONT, 9)).pack(
             side=tk.LEFT, padx=(0, 4)
         )
         self.mode_var = tk.StringVar()
@@ -310,7 +342,7 @@ class LiveCCWindow:
         self._set_mode_display(self.config.mode)
         self.mode_combo.bind("<<ComboboxSelected>>", self._on_mode_changed)
 
-        tk.Label(row2, text="Model:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=("DejaVu Sans", 9)).pack(
+        tk.Label(row2, text="Model:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=(_UI_FONT, 9)).pack(
             side=tk.LEFT, padx=(0, 4)
         )
         self.model_var = tk.StringVar(value=self.config.model_size)
@@ -325,7 +357,7 @@ class LiveCCWindow:
         self.model_combo.pack(side=tk.LEFT, padx=(0, 10))
         self.model_combo.bind("<<ComboboxSelected>>", self._on_model_or_device_changed)
 
-        tk.Label(row2, text="Device:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=("DejaVu Sans", 9)).pack(
+        tk.Label(row2, text="Device:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=(_UI_FONT, 9)).pack(
             side=tk.LEFT, padx=(0, 4)
         )
         self.device_var = tk.StringVar(value=self.config.device)
@@ -344,20 +376,15 @@ class LiveCCWindow:
         row3.pack(fill=tk.X)
 
         self.show_orig_var = tk.BooleanVar(value=self.config.show_original)
-        tk.Checkbutton(
+        ttk.Checkbutton(
             row3,
             text="Show Original",
             variable=self.show_orig_var,
             command=self._on_show_orig_toggle,
-            bg=self.PANEL_BG,
-            fg=self.TEXT_PRIMARY,
-            selectcolor="#1e2533",
-            activebackground=self.PANEL_BG,
-            activeforeground=self.TEXT_PRIMARY,
-            font=("DejaVu Sans", 8),
+            style="Dark.TCheckbutton",
         ).pack(side=tk.LEFT, padx=(0, 8))
 
-        tk.Label(row3, text="Opacity:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=("DejaVu Sans", 8)).pack(
+        tk.Label(row3, text="Opacity:", bg=self.PANEL_BG, fg=self.TEXT_ORIG, font=(_UI_FONT, 8)).pack(
             side=tk.LEFT
         )
         self.opacity_var = tk.DoubleVar(value=self.config.opacity)
@@ -377,57 +404,39 @@ class LiveCCWindow:
             bd=0,
         ).pack(side=tk.LEFT, padx=(2, 8))
 
-        tk.Button(
+        ttk.Button(
             row3,
             text="A-",
             command=lambda: self._adjust_font(-2),
-            bg="#1e2533",
-            fg=self.TEXT_PRIMARY,
-            relief=tk.FLAT,
-            padx=5,
-            font=("DejaVu Sans", 8, "bold"),
+            style="DarkBold.TButton",
+            width=3,
         ).pack(side=tk.LEFT, padx=(0, 2))
-        tk.Button(
+        ttk.Button(
             row3,
             text="A+",
             command=lambda: self._adjust_font(2),
-            bg="#1e2533",
-            fg=self.TEXT_PRIMARY,
-            relief=tk.FLAT,
-            padx=5,
-            font=("DejaVu Sans", 8, "bold"),
+            style="DarkBold.TButton",
+            width=3,
         ).pack(side=tk.LEFT, padx=(0, 10))
 
         # Utility buttons on right side
-        tk.Button(
+        ttk.Button(
             row3,
             text="Clear",
             command=self._clear_captions,
-            bg="#1e2533",
-            fg=self.TEXT_ORIG,
-            relief=tk.FLAT,
-            padx=7,
-            font=("DejaVu Sans", 8),
+            style="Muted.TButton",
         ).pack(side=tk.RIGHT)
-        tk.Button(
+        ttk.Button(
             row3,
             text="Save TXT",
             command=self._save_transcript,
-            bg="#1e2533",
-            fg=self.TEXT_PRIMARY,
-            relief=tk.FLAT,
-            padx=7,
-            font=("DejaVu Sans", 8),
+            style="Dark.TButton",
         ).pack(side=tk.RIGHT, padx=(0, 4))
-        tk.Button(
+        ttk.Button(
             row3,
             text="Copy",
             command=self._copy_captions,
-            bg="#1e2533",
-            fg=self.TEXT_PRIMARY,
-            relief=tk.FLAT,
-            padx=7,
-            font=("DejaVu Sans", 8),
+            style="Dark.TButton",
         ).pack(side=tk.RIGHT, padx=(0, 4))
 
         # --- Closed-Caption Display Box ---
@@ -469,12 +478,12 @@ class LiveCCWindow:
         fs = self.config.font_size
         orig_fs = max(10, fs - 4)
         badge_fs = max(9, fs - 5)
-        self.cc_text.tag_configure("cc_final", foreground=self.TEXT_PRIMARY, font=("DejaVu Sans", fs, "bold"))
-        self.cc_text.tag_configure("cc_interim", foreground=self.TEXT_INTERIM, font=("DejaVu Sans", fs, "italic"))
-        self.cc_text.tag_configure("orig_line", foreground=self.TEXT_ORIG, font=("DejaVu Sans", orig_fs))
-        self.cc_text.tag_configure("badge_tr", foreground=self.ACCENT_CYAN, font=("DejaVu Sans", badge_fs, "bold"))
-        self.cc_text.tag_configure("badge_en", foreground=self.ACCENT_GREEN, font=("DejaVu Sans", badge_fs, "bold"))
-        self.cc_text.tag_configure("timestamp", foreground=self.TEXT_MUTED, font=("DejaVu Sans", badge_fs))
+        self.cc_text.tag_configure("cc_final", foreground=self.TEXT_PRIMARY, font=(_UI_FONT, fs, "bold"))
+        self.cc_text.tag_configure("cc_interim", foreground=self.TEXT_INTERIM, font=(_UI_FONT, fs, "italic"))
+        self.cc_text.tag_configure("orig_line", foreground=self.TEXT_ORIG, font=(_UI_FONT, orig_fs))
+        self.cc_text.tag_configure("badge_tr", foreground=self.ACCENT_CYAN, font=(_UI_FONT, badge_fs, "bold"))
+        self.cc_text.tag_configure("badge_en", foreground=self.ACCENT_GREEN, font=(_UI_FONT, badge_fs, "bold"))
+        self.cc_text.tag_configure("timestamp", foreground=self.TEXT_MUTED, font=(_UI_FONT, badge_fs))
 
     def _show_welcome_hint(self) -> None:
         self.cc_text.configure(state=tk.NORMAL)
@@ -564,14 +573,25 @@ class LiveCCWindow:
             self.controller.stop()
             self.root.after(150, self._start_pipeline)
 
+    def _toggle_pin_button(self) -> None:
+        self.pin_var.set(not bool(self.pin_var.get()))
+        self._on_pin_toggle()
+
     def _on_pin_toggle(self) -> None:
-        self.config.always_on_top = bool(self.pin_var.get())
+        pinned = bool(self.pin_var.get())
+        self.config.always_on_top = pinned
+        self.pin_btn.configure(style="ToggleOn.TButton" if pinned else "ToggleOff.TButton")
         self._apply_window_attributes()
         self._save_prefs()
+
+    def _toggle_compact_button(self) -> None:
+        self.compact_var.set(not bool(self.compact_var.get()))
+        self._on_compact_toggle()
 
     def _on_compact_toggle(self) -> None:
         compact = bool(self.compact_var.get())
         self.config.compact_mode = compact
+        self.compact_btn.configure(style="ToggleOn.TButton" if compact else "ToggleOff.TButton")
         self._apply_compact_mode(compact)
         self._save_prefs()
 
@@ -619,12 +639,12 @@ class LiveCCWindow:
     def _toggle_start_stop(self) -> None:
         if self.controller.is_running:
             self.controller.stop()
-            self.start_btn.configure(text="▶ Start", bg=self.ACCENT_BLUE)
+            self.start_btn.configure(text="▶ Start", style="Start.TButton")
         else:
             self._start_pipeline()
 
     def _start_pipeline(self) -> None:
-        self.start_btn.configure(text="⏸ Stop", bg=self.ACCENT_RED)
+        self.start_btn.configure(text="⏸ Stop", style="Stop.TButton")
         self.controller.start()
 
     def _poll_events(self) -> None:
@@ -652,7 +672,7 @@ class LiveCCWindow:
             }
             self.status_dot.configure(fg=color_map.get(evt.state, self.TEXT_MUTED))
             if evt.state in ("idle", "error") and not self.controller.is_running:
-                self.start_btn.configure(text="▶ Start", bg=self.ACCENT_BLUE)
+                self.start_btn.configure(text="▶ Start", style="Start.TButton")
 
         elif isinstance(evt, LevelEvent):
             # Map RMS ~0..0.18 smoothly to 0..76 px bar width.
@@ -777,10 +797,32 @@ class LiveCCWindow:
             pass
         save_config(self.config, self.paths.config_file)
 
+    def _install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+
+        def _handle_sig(_signum: int, _frame: object) -> None:
+            try:
+                self.root.after_idle(self._on_close)
+            except tk.TclError:
+                pass
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, _handle_sig)
+            except (ValueError, OSError):
+                pass
+
     def _on_close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
         self._save_prefs()
         self.controller.stop()
-        self.root.destroy()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
 
     def run(self) -> None:
         self.root.mainloop()

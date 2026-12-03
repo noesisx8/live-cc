@@ -2,7 +2,11 @@
 
 import json
 
-from live_cc.audio import parse_pactl_sources_json, parse_pactl_sources_text
+from live_cc.audio import (
+    parse_avfoundation_audio_devices,
+    parse_pactl_sources_json,
+    parse_pactl_sources_text,
+)
 
 
 def test_parse_pactl_sources_json() -> None:
@@ -45,3 +49,24 @@ Source #2
     assert sources[0].display_label.startswith("[Desktop]")
     assert sources[1].is_monitor is False
     assert sources[1].display_label.startswith("[Mic]")
+
+
+def test_parse_avfoundation_audio_devices() -> None:
+    raw = """[AVFoundation indev @ 0x7a8900c140] AVFoundation video devices:
+[AVFoundation indev @ 0x7a8900c140] [0] MacBook Neo Camera
+[AVFoundation indev @ 0x7a8900c140] [1] Capture screen 0
+[AVFoundation indev @ 0x7a8900c140] AVFoundation audio devices:
+[AVFoundation indev @ 0x7a8900c140] [0] MacBook Neo Microphone
+[AVFoundation indev @ 0x7a8900c140] [1] BlackHole 2ch
+[in#0 @ 0x7a8900c000] Error opening input: Input/output error
+"""
+    sources = parse_avfoundation_audio_devices(raw)
+    assert len(sources) == 2
+    assert sources[0].name == "avf:0"
+    assert sources[0].description == "MacBook Neo Microphone"
+    assert sources[0].is_monitor is False
+    assert sources[0].display_label == "[Mic] MacBook Neo Microphone"
+    assert sources[1].name == "avf:1"
+    assert sources[1].description == "BlackHole 2ch"
+    assert sources[1].is_monitor is True
+    assert sources[1].display_label == "[Desktop] BlackHole 2ch"
