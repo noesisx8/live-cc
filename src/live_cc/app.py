@@ -7,11 +7,11 @@ import queue
 import sys
 import threading
 import time
-from dataclasses import dataclass
-from pathlib import Path
+from collections import deque
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
-from live_cc.audio import AudioCaptureStream, AudioSource, list_audio_sources
+from live_cc.audio import MAX_CAPTURE_AGE_S, AudioCaptureStream, AudioSource, list_audio_sources
 from live_cc.config import AppConfig, AppPaths, load_config, resolve_paths, save_config
 from live_cc.engine import CaptionResult, SpeechEngine
 from live_cc.vad import SpeechSegment, StreamingVADSegmenter
@@ -39,281 +39,331 @@ class ErrorEvent:
     message: str
 
 
-UIEvent = StatusEvent | LevelEvent | CaptionEvent | ErrorEvent
+@dataclass(frozen=True)
+class GapEvent:
+    pass
+
+
+UIEvent = StatusEvent | LevelEvent | CaptionEvent | ErrorEvent | GapEvent
+
+
+class InferenceBacklog:
+    """Keep ordered finals and at most one pending preview."""
+
+    MAX_FINALS = 8
+    MAX_FINAL_AGE_S = 3.0
+    MAX_PREVIEW_AGE_S = 1.4
+
+    def __init__(self) -> None:
+        self._ready = threading.Condition()
+        self._finals: deque[tuple[float, SpeechSegment]] = deque()
+        self._preview: Optional[tuple[float, SpeechSegment]] = None
+        self._closed = False
+
+    def put(self, segment: SpeechSegment, now: float) -> bool:
+        """Return whether an older final had to be dropped."""
+        with self._ready:
+            if segment.is_final:
+                self._preview = None
+                dropped = len(self._finals) == self.MAX_FINALS
+                if dropped:
+                    self._finals.popleft()
+                self._finals.append((now, segment))
+            else:
+                if self._finals:
+                    return False
+                self._preview = (now, segment)
+                dropped = False
+            self._ready.notify()
+            return dropped
+
+    def take(self) -> tuple[Optional[SpeechSegment], bool, bool]:
+        with self._ready:
+            self._ready.wait_for(lambda: self._finals or self._preview or self._closed)
+            now = time.monotonic()
+            dropped = False
+            while self._finals:
+                queued_at, segment = self._finals.popleft()
+                if now - queued_at <= self.MAX_FINAL_AGE_S:
+                    return segment, dropped, False
+                dropped = True
+            preview, self._preview = self._preview, None
+            if preview is not None and now - preview[0] <= self.MAX_PREVIEW_AGE_S:
+                return preview[1], dropped, False
+            return None, dropped, self._closed
+
+    def discard_preview(self) -> None:
+        with self._ready:
+            self._preview = None
+
+    def has_final(self) -> bool:
+        with self._ready:
+            return bool(self._finals)
+
+    def close(self) -> None:
+        with self._ready:
+            self._closed = True
+            self._preview = None
+            self._ready.notify_all()
+
+
+@dataclass
+class CaptureSession:
+    config: AppConfig
+    stop: threading.Event = field(default_factory=threading.Event)
+    backlog: InferenceBacklog = field(default_factory=InferenceBacklog)
+    speaking: bool = False
+    discontinuities: int = 0
 
 
 class PipelineController:
-    """Coordinates audio capture, VAD segmentation, and Whisper inference threads."""
+    """Serialize capture sessions and keep model loads and cleanup off the UI thread."""
 
     def __init__(self, config: AppConfig, paths: AppPaths) -> None:
         self.config = config
         self.paths = paths
-        self.ui_queue: queue.Queue[UIEvent] = queue.Queue(maxsize=200)
-
+        self.ui_queue: queue.Queue[UIEvent] = queue.Queue()
         self._lock = threading.Lock()
-        self._running = False
-        self._stop_event = threading.Event()
-        self._audio_stream: Optional[AudioCaptureStream] = None
+        self._worker: Optional[threading.Thread] = None
+        self._requested: Optional[CaptureSession] = None
+        self._visible: Optional[CaptureSession] = None
+        self._level: Optional[LevelEvent] = None
+        self._gap_reported = False
         self._engine: Optional[SpeechEngine] = None
         self._loaded_signature: Optional[tuple[str, str, bool]] = None
 
-        self._segment_queue: queue.Queue[Optional[SpeechSegment]] = queue.Queue(maxsize=8)
-        self._vad_thread: Optional[threading.Thread] = None
-        self._infer_thread: Optional[threading.Thread] = None
-        self._vad = StreamingVADSegmenter(
-            energy_threshold=config.energy_threshold,
-            silence_ms=config.silence_ms,
-            max_utterance_s=config.max_utterance_s,
-            interim_interval_s=config.interim_interval_s,
-        )
-
     @property
     def is_running(self) -> bool:
-        return self._running
+        with self._lock:
+            return self._requested is not None
 
-    def _emit(self, event: UIEvent) -> None:
-        try:
-            self.ui_queue.put_nowait(event)
-        except queue.Full:
-            # Drop oldest LevelEvent if saturated, keep status/captions flowing.
-            try:
-                self.ui_queue.get_nowait()
-            except queue.Empty:
-                pass
-            try:
+    def _emit(self, session: CaptureSession, event: UIEvent) -> None:
+        with self._lock:
+            if self._visible is not session:
+                return
+            if session.stop.is_set() and isinstance(event, (LevelEvent, StatusEvent)):
+                return
+            if isinstance(event, LevelEvent):
+                self._level = event
+            elif isinstance(event, GapEvent):
+                if not self._gap_reported:
+                    self._gap_reported = True
+                    self.ui_queue.put_nowait(event)
+            else:
                 self.ui_queue.put_nowait(event)
-            except queue.Full:
-                pass
+
+    def take_level(self) -> Optional[LevelEvent]:
+        with self._lock:
+            level, self._level = self._level, None
+            return level
 
     def list_sources(self) -> list[AudioSource]:
         return list_audio_sources()
 
     def update_live_settings(self, config: AppConfig) -> None:
-        """Apply non-restart settings immediately while running."""
-        self.config = config
-        self._vad.update_params(
+        with self._lock:
+            self.config = config
+            if self._requested is not None:
+                self._requested.config = replace(config)
+
+    def start(self) -> None:
+        with self._lock:
+            if self._requested is not None:
+                return
+            session = CaptureSession(replace(self.config))
+            self._requested = self._visible = session
+            self._level = LevelEvent(0.0, False)
+            self._gap_reported = False
+            while True:
+                try:
+                    self.ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+            self.ui_queue.put_nowait(StatusEvent("loading", "Preparing capture..."))
+            if self._worker is None:
+                self._worker = threading.Thread(target=self._run, name="pipeline", daemon=True)
+                self._worker.start()
+
+    def stop(self) -> None:
+        """Request shutdown. The capture worker releases its own resources."""
+        with self._lock:
+            if self._requested is not None:
+                self._requested.stop.set()
+                self._requested = None
+                self._level = LevelEvent(0.0, False)
+                self.ui_queue.put_nowait(StatusEvent("idle", "Paused"))
+
+    def wait_for_shutdown(self, timeout: float) -> None:
+        with self._lock:
+            worker = self._worker
+        if worker is not None:
+            worker.join(timeout)
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                session = self._requested
+                if session is None:
+                    self._worker = None
+                    return
+            try:
+                self._run_session(session)
+            except Exception as exc:
+                self._fail_session(session, f"Pipeline error: {exc}")
+            finally:
+                with self._lock:
+                    if self._requested is session:
+                        self._requested = None
+
+    def _fail_session(self, session: CaptureSession, message: str) -> None:
+        session.stop.set()
+        with self._lock:
+            if self._requested is not session:
+                return
+            self._requested = None
+            self._level = LevelEvent(0.0, False)
+            self.ui_queue.put_nowait(StatusEvent("error", message))
+
+    def _run_session(self, session: CaptureSession) -> None:
+        config = session.config
+        signature = (config.model_size, config.device, config.offline_only)
+        engine = self._engine
+        if engine is None or self._loaded_signature != signature:
+            self._emit(session, StatusEvent("loading", f"Loading Whisper '{config.model_size}' ({config.device})..."))
+            engine = SpeechEngine(
+                model_size=config.model_size,
+                device=config.device,
+                model_cache_dir=self.paths.model_cache_dir,
+                offline_only=config.offline_only,
+            )
+            engine.load()
+            self._engine, self._loaded_signature = engine, signature
+        if session.stop.is_set():
+            return
+
+        capture = threading.Thread(
+            target=self._capture,
+            args=(session, config.audio_source, engine),
+            name="capture-and-vad",
+            daemon=True,
+        )
+        capture.start()
+        try:
+            self._infer(session, engine)
+        finally:
+            session.stop.set()
+            capture.join()
+
+    def _capture(self, session: CaptureSession, source: str, engine: SpeechEngine) -> None:
+        try:
+            if session.stop.is_set():
+                return
+            stream = AudioCaptureStream(source_name=source, on_error=lambda msg: self._fail_session(session, msg))
+            try:
+                stream.start()
+                self._emit(session, StatusEvent(
+                    "listening",
+                    f"Listening via {stream.backend_name} ({engine.active_device} {engine.active_compute_type})",
+                ))
+                self._segment_audio(session, stream)
+            finally:
+                stream.stop()
+        except Exception as exc:
+            self._fail_session(session, f"Audio capture error: {exc}")
+        finally:
+            session.backlog.close()
+
+    def _segment_audio(self, session: CaptureSession, stream: AudioCaptureStream) -> None:
+        config = session.config
+        vad = StreamingVADSegmenter(
             energy_threshold=config.energy_threshold,
             silence_ms=config.silence_ms,
             max_utterance_s=config.max_utterance_s,
             interim_interval_s=config.interim_interval_s,
         )
-
-    def start(self) -> None:
-        """Load model (if needed) and begin capturing + transcribing in background."""
-        with self._lock:
-            if self._running:
-                return
-            self._running = True
-            self._stop_event.clear()
-
-        threading.Thread(target=self._startup_and_run, name="pipeline-start", daemon=True).start()
-
-    def _startup_and_run(self) -> None:
-        try:
-            sig = (self.config.model_size, self.config.device, self.config.offline_only)
-            if self._engine is None or self._loaded_signature != sig or not self._engine.is_loaded:
-                self._emit(
-                    StatusEvent(
-                        "loading",
-                        f"Loading Whisper '{self.config.model_size}' ({self.config.device})...",
-                    )
-                )
-                engine = SpeechEngine(
-                    model_size=self.config.model_size,
-                    device=self.config.device,
-                    model_cache_dir=self.paths.model_cache_dir,
-                    offline_only=self.config.offline_only,
-                )
-                dev, ctype = engine.load()
-                if self._stop_event.is_set():
-                    return
-                self._engine = engine
-                self._loaded_signature = sig
-                self._emit(StatusEvent("listening", f"Model ready ({dev} {ctype}) - Listening..."))
-
-            self._vad = StreamingVADSegmenter(
-                energy_threshold=self.config.energy_threshold,
-                silence_ms=self.config.silence_ms,
-                max_utterance_s=self.config.max_utterance_s,
-                interim_interval_s=self.config.interim_interval_s,
-            )
-
-            # Clear any leftover queued segments from previous run.
-            while not self._segment_queue.empty():
-                try:
-                    self._segment_queue.get_nowait()
-                except queue.Empty:
-                    break
-
-            stream = AudioCaptureStream(
-                source_name=self.config.audio_source,
-                on_error=self._handle_audio_error,
-            )
-            stream.start()
-            self._audio_stream = stream
-
-            self._vad_thread = threading.Thread(
-                target=self._vad_loop,
-                name="vad-loop",
-                daemon=True,
-            )
-            self._infer_thread = threading.Thread(
-                target=self._inference_loop,
-                name="inference-loop",
-                daemon=True,
-            )
-            self._vad_thread.start()
-            self._infer_thread.start()
-
-            assert self._engine is not None
-            self._emit(
-                StatusEvent(
-                    "listening",
-                    f"Listening via {stream.backend_name} ({self._engine.active_device} {self._engine.active_compute_type})",
-                )
-            )
-        except Exception as exc:
-            self._running = False
-            self._emit(ErrorEvent(f"Failed to start: {exc}"))
-            self._emit(StatusEvent("error", f"Error: {exc}"))
-
-    def _handle_audio_error(self, msg: str) -> None:
-        if self._stop_event.is_set():
-            return
-        self._emit(ErrorEvent(msg))
-        self.stop()
-
-    def _enqueue_segment(self, seg: SpeechSegment) -> None:
-        """Push speech segment, dropping stale interim segments if inference is busy."""
-        if not seg.is_final and self._segment_queue.full():
-            return
-        if seg.is_final and self._segment_queue.full():
-            # Drain oldest interim items to make room for final utterance.
-            kept: list[Optional[SpeechSegment]] = []
-            while not self._segment_queue.empty():
-                try:
-                    item = self._segment_queue.get_nowait()
-                    if item is not None and item.is_final:
-                        kept.append(item)
-                except queue.Empty:
-                    break
-            for item in kept[-6:]:
-                try:
-                    self._segment_queue.put_nowait(item)
-                except queue.Full:
-                    break
-        try:
-            self._segment_queue.put_nowait(seg)
-        except queue.Full:
-            pass
-
-    def _vad_loop(self) -> None:
-        assert self._audio_stream is not None
         last_level_emit = 0.0
-        was_speaking = False
-
-        while not self._stop_event.is_set():
+        expected_sequence = 0
+        while not session.stop.is_set():
             try:
-                frame = self._audio_stream.frame_queue.get(timeout=0.1)
+                frame = stream.frame_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
 
-            rms, segment = self._vad.process_frame(frame)
             now = time.monotonic()
-            speaking = self._vad.is_speaking
-
-            if now - last_level_emit >= 0.06 or speaking != was_speaking:
-                last_level_emit = now
-                self._emit(LevelEvent(rms=rms, speaking=speaking))
-                if speaking != was_speaking:
-                    was_speaking = speaking
-                    if speaking:
-                        self._emit(StatusEvent("speaking", "Speech detected..."))
-                    else:
-                        self._emit(StatusEvent("listening", "Listening..."))
-
-            if segment is not None:
-                self._enqueue_segment(segment)
-
-        # Flush any trailing speech when stopping.
-        trailing = self._vad.flush()
-        if trailing is not None:
-            self._enqueue_segment(trailing)
-        try:
-            self._segment_queue.put(None, timeout=0.5)
-        except queue.Full:
-            pass
-
-    def _inference_loop(self) -> None:
-        while True:
-            try:
-                seg = self._segment_queue.get(timeout=0.2)
-            except queue.Empty:
-                if self._stop_event.is_set():
-                    break
-                continue
-            if seg is None:
-                break
-
-            # Coalesce multiple queued interim segments into the latest one.
-            if not seg.is_final:
-                while not self._segment_queue.empty():
-                    try:
-                        nxt = self._segment_queue.queue[0]
-                    except IndexError:
-                        break
-                    if nxt is None or nxt.is_final:
-                        break
-                    try:
-                        seg = self._segment_queue.get_nowait() or seg
-                    except queue.Empty:
-                        break
-
-            engine = self._engine
-            if engine is None:
+            expired = now - frame.captured_at > MAX_CAPTURE_AGE_S
+            if expired or frame.sequence != expected_sequence:
+                vad.flush()
+                session.speaking = False
+                session.discontinuities += 1
+                session.backlog.discard_preview()
+                self._emit(session, GapEvent())
+            expected_sequence = frame.sequence + 1
+            if expired:
                 continue
 
-            self._emit(StatusEvent("translating", "Transcribing / translating..."))
-            try:
-                result = engine.process_segment(
-                    seg,
-                    mode=self.config.mode,
-                    source_language=self.config.source_language,
+            if session.config is not config:
+                config = session.config
+                vad.update_params(
+                    energy_threshold=config.energy_threshold,
+                    silence_ms=config.silence_ms,
+                    max_utterance_s=config.max_utterance_s,
+                    interim_interval_s=config.interim_interval_s,
                 )
-            except Exception as exc:
-                self._emit(ErrorEvent(f"Inference error: {exc}"))
-                continue
+            rms, segment = vad.process_frame(frame.samples)
+            speaking = vad.is_speaking
+            if now - last_level_emit >= 0.06 or speaking != session.speaking:
+                self._emit(session, LevelEvent(rms, speaking))
+                last_level_emit = now
+            if speaking != session.speaking:
+                session.speaking = speaking
+                self._emit_activity(session)
+            if segment is not None and session.backlog.put(segment, now):
+                self._emit(session, GapEvent())
 
-            if result is not None:
-                self._emit(CaptionEvent(result))
+        trailing = vad.flush()
+        if trailing is not None and session.backlog.put(trailing, time.monotonic()):
+            self._emit(session, GapEvent())
 
-            if not self._stop_event.is_set():
-                state = "speaking" if self._vad.is_speaking else "listening"
-                msg = "Speech detected..." if state == "speaking" else "Listening..."
-                self._emit(StatusEvent(state, msg))
+    def _emit_activity(self, session: CaptureSession) -> None:
+        if session.speaking:
+            self._emit(session, StatusEvent("speaking", "Speech detected..."))
+        else:
+            self._emit(session, StatusEvent("listening", "Listening..."))
 
-    def stop(self) -> None:
-        """Stop capturing and draining threads cleanly."""
-        with self._lock:
-            if not self._running and self._audio_stream is None:
+    def _infer(self, session: CaptureSession, engine: SpeechEngine) -> None:
+        while True:
+            if self._visible is not session:
                 return
-            self._running = False
-            self._stop_event.set()
-
-        if self._audio_stream is not None:
-            self._audio_stream.stop()
-            self._audio_stream = None
-
-        if self._vad_thread is not None and self._vad_thread.is_alive():
-            self._vad_thread.join(timeout=2.0)
-        self._vad_thread = None
-
-        if self._infer_thread is not None and self._infer_thread.is_alive():
-            self._infer_thread.join(timeout=3.0)
-        self._infer_thread = None
-
-        self._emit(LevelEvent(rms=0.0, speaking=False))
-        self._emit(StatusEvent("idle", "Paused"))
+            segment, dropped, closed = session.backlog.take()
+            if dropped:
+                self._emit(session, GapEvent())
+            if segment is None:
+                if closed:
+                    return
+                continue
+            if self._visible is not session:
+                return
+            if not segment.is_final and session.stop.is_set():
+                continue
+            if not session.stop.is_set():
+                self._emit(session, StatusEvent("translating", "Transcribing / translating..."))
+            config = session.config
+            discontinuities = session.discontinuities
+            try:
+                result = engine.process_segment(segment, mode=config.mode, source_language=config.source_language)
+            except Exception as exc:
+                self._emit(session, ErrorEvent(f"Inference error: {exc}"))
+                continue
+            if result is not None and (
+                segment.is_final or (
+                    not session.stop.is_set()
+                    and session.discontinuities == discontinuities
+                    and not session.backlog.has_final()
+                )
+            ):
+                self._emit(session, CaptionEvent(result))
+            if not session.stop.is_set():
+                self._emit_activity(session)
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -379,6 +429,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         app.run()
     finally:
         controller.stop()
+        controller.wait_for_shutdown(timeout=3.5)
         save_config(config, paths.config_file)
     return 0
 

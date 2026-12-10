@@ -7,6 +7,7 @@ import queue
 import shutil
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -17,6 +18,14 @@ CHANNELS = 1
 FRAME_MS = 30
 FRAME_SAMPLES = (SAMPLE_RATE * FRAME_MS) // 1000  # 480 samples
 FRAME_BYTES = FRAME_SAMPLES * 2  # s16le = 2 bytes per sample
+MAX_CAPTURE_AGE_S = 0.5
+
+
+@dataclass(frozen=True)
+class CapturedFrame:
+    samples: np.ndarray
+    captured_at: float
+    sequence: int
 
 
 @dataclass(frozen=True)
@@ -219,7 +228,10 @@ class AudioCaptureStream:
     ) -> None:
         self.source_name = source_name
         self.on_error = on_error
-        self.frame_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=250)
+        self.frame_queue: queue.Queue[CapturedFrame] = queue.Queue(
+            maxsize=int(MAX_CAPTURE_AGE_S * 1000 / FRAME_MS)
+        )
+        self._next_sequence = 0
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._proc: Optional[subprocess.Popen[bytes]] = None
@@ -293,8 +305,9 @@ class AudioCaptureStream:
         self._thread.start()
 
     def _read_subprocess_loop(self) -> None:
-        assert self._proc is not None
-        stdout = self._proc.stdout
+        proc = self._proc
+        assert proc is not None
+        stdout = proc.stdout
         if stdout is None:
             return
 
@@ -310,9 +323,9 @@ class AudioCaptureStream:
             if not chunk:
                 if not self._stop_event.is_set():
                     err_msg = ""
-                    if self._proc.stderr is not None:
+                    if proc.stderr is not None and proc.poll() is not None:
                         try:
-                            err_msg = self._proc.stderr.read().decode("utf-8", errors="replace").strip()
+                            err_msg = proc.stderr.read().decode("utf-8", errors="replace").strip()
                         except Exception:
                             err_msg = ""
                     if self.on_error:
@@ -341,6 +354,8 @@ class AudioCaptureStream:
         def callback(indata: np.ndarray, frames: int, _time: object, status: object) -> None:
             if self._stop_event.is_set():
                 return
+            if getattr(status, "input_overflow", False):
+                self._next_sequence += 1
             mono = indata[:, 0].astype(np.float32, copy=True)
             self._enqueue_frame(mono)
 
@@ -352,10 +367,12 @@ class AudioCaptureStream:
             blocksize=FRAME_SAMPLES,
             callback=callback,
         )
-        stream.start()
         self._sd_stream = stream
+        stream.start()
 
-    def _enqueue_frame(self, frame: np.ndarray) -> None:
+    def _enqueue_frame(self, samples: np.ndarray) -> None:
+        frame = CapturedFrame(samples, time.monotonic(), self._next_sequence)
+        self._next_sequence += 1
         try:
             self.frame_queue.put_nowait(frame)
         except queue.Full:
@@ -372,20 +389,19 @@ class AudioCaptureStream:
     def stop(self) -> None:
         """Stop capturing audio and release resources cleanly."""
         self._stop_event.set()
-        if self._proc is not None:
+        proc = self._proc
+        if proc is not None:
             try:
-                self._proc.terminate()
-                self._proc.wait(timeout=1.5)
+                proc.terminate()
+                proc.wait(timeout=1.5)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
-            except Exception:
+                proc.kill()
+                proc.wait()
+            except ProcessLookupError:
                 pass
-            finally:
-                self._proc = None
 
         if self._sd_stream is not None:
             try:
-                self._sd_stream.stop()  # type: ignore[attr-defined]
                 self._sd_stream.close()  # type: ignore[attr-defined]
             except Exception:
                 pass
@@ -394,4 +410,10 @@ class AudioCaptureStream:
 
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=1.5)
+        if proc is not None:
+            if self._thread is None or not self._thread.is_alive():
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        pipe.close()
+            self._proc = None
         self._thread = None

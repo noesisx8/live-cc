@@ -13,6 +13,7 @@ from typing import Optional
 from live_cc.app import (
     CaptionEvent,
     ErrorEvent,
+    GapEvent,
     LevelEvent,
     PipelineController,
     StatusEvent,
@@ -27,6 +28,8 @@ from live_cc.config import (
     save_config,
 )
 from live_cc.engine import CaptionResult
+
+VISIBLE_CAPTION_LIMIT = 250
 
 _MODE_LABELS: tuple[tuple[str, str], ...] = (
     ("auto_translate", "Translate -> EN (+ Original)"),
@@ -163,6 +166,9 @@ class LiveCCWindow:
         self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
         self.status_label.bind("<ButtonPress-1>", self._start_drag)
         self.status_label.bind("<B1-Motion>", self._on_drag)
+        self.gap_label = tk.Label(
+            self.header, text="Caption gap", bg=self.HEADER_BG, fg=self.ACCENT_AMBER,
+        )
 
         # Live audio level bar
         self.level_canvas = tk.Canvas(
@@ -536,7 +542,7 @@ class LiveCCWindow:
             self._save_prefs()
             if self.controller.is_running:
                 self.controller.stop()
-                self.root.after(150, self._start_pipeline)
+                self._start_pipeline()
 
     def _on_lang_changed(self, _evt: object = None) -> None:
         lbl = self.lang_var.get()
@@ -562,7 +568,7 @@ class LiveCCWindow:
         self._save_prefs()
         if self.controller.is_running:
             self.controller.stop()
-            self.root.after(150, self._start_pipeline)
+            self._start_pipeline()
 
     def _on_pin_toggle(self) -> None:
         self.config.always_on_top = bool(self.pin_var.get())
@@ -625,6 +631,7 @@ class LiveCCWindow:
 
     def _start_pipeline(self) -> None:
         self.start_btn.configure(text="⏸ Stop", bg=self.ACCENT_RED)
+        self.gap_label.pack_forget()
         self.controller.start()
 
     def _poll_events(self) -> None:
@@ -637,6 +644,9 @@ class LiveCCWindow:
             drained += 1
             self._handle_event(evt)
 
+        level = self.controller.take_level()
+        if level is not None:
+            self._handle_event(level)
         self.root.after(40, self._poll_events)
 
     def _handle_event(self, evt: object) -> None:
@@ -664,6 +674,14 @@ class LiveCCWindow:
 
         elif isinstance(evt, CaptionEvent):
             self._apply_caption(evt.result)
+
+        elif isinstance(evt, GapEvent):
+            self.gap_label.pack(side=tk.LEFT, before=self.level_canvas)
+            if self._has_interim:
+                self.cc_text.configure(state=tk.NORMAL)
+                self.cc_text.delete("interim_start", tk.END)
+                self.cc_text.configure(state=tk.DISABLED)
+                self._has_interim = False
 
         elif isinstance(evt, ErrorEvent):
             self.status_var.set(evt.message)
@@ -698,14 +716,14 @@ class LiveCCWindow:
             self._has_interim = False
 
         if res.is_final:
+            if len(self._history) >= VISIBLE_CAPTION_LIMIT:
+                oldest = self._history[-VISIBLE_CAPTION_LIMIT].result
+                lines = 1 + bool(self.config.show_original and oldest.translated and oldest.original_text)
+                self.cc_text.delete("1.0", f"1.0 + {lines} lines")
             self._history.append(entry)
-            if len(self._history) > 250:
-                self._history = self._history[-250:]
-                self._rerender_history_locked()
-            else:
-                self._insert_entry_block(entry, interim=False)
+            self._insert_entry_block(entry, interim=False)
         else:
-            self.cc_text.mark_set("interim_start", tk.END)
+            self.cc_text.mark_set("interim_start", "end-1c")
             self.cc_text.mark_gravity("interim_start", tk.LEFT)
             self._insert_entry_block(entry, interim=True)
             self._has_interim = True
@@ -715,7 +733,7 @@ class LiveCCWindow:
 
     def _rerender_history_locked(self) -> None:
         self.cc_text.delete("1.0", tk.END)
-        for entry in self._history:
+        for entry in self._history[-VISIBLE_CAPTION_LIMIT:]:
             self._insert_entry_block(entry, interim=False)
 
     def _rerender_history(self) -> None:
