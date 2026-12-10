@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -151,9 +153,133 @@ def parse_pactl_sources_text(raw_text: str, default_sink: Optional[str]) -> list
     return sources
 
 
+_AVF_DEVICE_RE = re.compile(r"\[(\d+)\]\s+(.+)$")
+_LOOPBACK_KEYWORDS = ("monitor", "loopback", "blackhole", "soundflower", "vb-cable", "existential")
+
+
+def _is_loopback_name(name: str) -> bool:
+    lower = name.lower()
+    return any(kw in lower for kw in _LOOPBACK_KEYWORDS)
+
+
+def parse_avfoundation_audio_devices(raw_output: str) -> list[AudioSource]:
+    """Parse `ffmpeg -f avfoundation -list_devices true -i ""` output for audio inputs."""
+    sources: list[AudioSource] = []
+    in_audio_section = False
+    for raw_line in raw_output.splitlines():
+        line = raw_line.strip()
+        if "AVFoundation audio devices:" in line:
+            in_audio_section = True
+            continue
+        if "AVFoundation video devices:" in line:
+            in_audio_section = False
+            continue
+        if not in_audio_section:
+            continue
+        if line.startswith("[in#") or line.startswith("Error opening"):
+            break
+        match = _AVF_DEVICE_RE.search(line)
+        if not match:
+            continue
+        idx = match.group(1)
+        desc = match.group(2).strip()
+        is_mon = _is_loopback_name(desc)
+        sources.append(
+            AudioSource(
+                name=f"avf:{idx}",
+                description=desc,
+                is_monitor=is_mon,
+                is_default_desktop=False,
+            )
+        )
+    return sources
+
+
+def _list_macos_avfoundation_sources() -> list[AudioSource]:
+    if not shutil.which("ffmpeg"):
+        return []
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    return parse_avfoundation_audio_devices(combined)
+
+
+def _list_sounddevice_sources() -> list[AudioSource]:
+    sources: list[AudioSource] = []
+    try:
+        import sounddevice as sd  # type: ignore[import-not-found]
+
+        devices = sd.query_devices()
+        for idx, dev in enumerate(devices):
+            if int(dev.get("max_input_channels", 0)) > 0:
+                name = str(dev.get("name", f"Device {idx}"))
+                sources.append(
+                    AudioSource(
+                        name=f"sd:{idx}",
+                        description=name,
+                        is_monitor=_is_loopback_name(name),
+                        is_default_desktop=False,
+                    )
+                )
+    except Exception:
+        pass
+    return sources
+
+
 def list_audio_sources() -> list[AudioSource]:
     """Discover available desktop-audio monitor and microphone sources."""
     sources: list[AudioSource] = []
+    if sys.platform == "darwin":
+        from live_cc.macos_audio import find_macos_audio_helper
+
+        has_native_helper = find_macos_audio_helper() is not None or shutil.which("swiftc") is not None
+        avf_sources = _list_macos_avfoundation_sources()
+        sd_sources = _list_sounddevice_sources() if not avf_sources else []
+
+        if has_native_helper:
+            sources.append(
+                AudioSource(
+                    name="auto",
+                    description="macOS System Audio (ScreenCaptureKit)",
+                    is_monitor=True,
+                    is_default_desktop=True,
+                )
+            )
+        else:
+            loopback_src = next((s for s in (*avf_sources, *sd_sources) if s.is_monitor), None)
+            if loopback_src is not None:
+                sources.append(
+                    AudioSource(
+                        name="auto",
+                        description=loopback_src.description,
+                        is_monitor=True,
+                        is_default_desktop=True,
+                    )
+                )
+
+        discovered = avf_sources or sd_sources
+        discovered.sort(key=lambda s: (not s.is_monitor, s.description.lower()))
+        sources.extend(discovered)
+
+        if not sources:
+            sources.append(
+                AudioSource(
+                    name="auto",
+                    description="Default System Audio",
+                    is_monitor=True,
+                    is_default_desktop=True,
+                )
+            )
+        return sources
+
     if shutil.which("pactl"):
         default_sink = get_default_sink()
         json_out = _run_cmd(["pactl", "-f", "json", "list", "sources"])
@@ -177,24 +303,7 @@ def list_audio_sources() -> list[AudioSource]:
             return [auto_entry, *sources]
 
     # Optional cross-platform fallback if sounddevice is installed.
-    try:
-        import sounddevice as sd  # type: ignore[import-not-found]
-
-        devices = sd.query_devices()
-        for idx, dev in enumerate(devices):
-            if int(dev.get("max_input_channels", 0)) > 0:
-                name = str(dev.get("name", f"Device {idx}"))
-                is_mon = "monitor" in name.lower() or "loopback" in name.lower()
-                sources.append(
-                    AudioSource(
-                        name=f"sd:{idx}",
-                        description=name,
-                        is_monitor=is_mon,
-                        is_default_desktop=False,
-                    )
-                )
-    except Exception:
-        pass
+    sources.extend(_list_sounddevice_sources())
 
     if not sources:
         sources.append(
@@ -209,9 +318,11 @@ def list_audio_sources() -> list[AudioSource]:
 
 
 def resolve_capture_target(source_name: str) -> Optional[str]:
-    """Resolve `'auto'` to the current default sink monitor name when possible."""
+    """Resolve `'auto'` to the current default sink/system audio target when possible."""
     if source_name and source_name != "auto":
         return source_name
+    if sys.platform == "darwin":
+        return "macos-system"
     default_sink = get_default_sink()
     if default_sink:
         return f"{default_sink}.monitor"
@@ -249,6 +360,17 @@ class AudioCaptureStream:
             self._start_sounddevice(int(target.split(":", 1)[1]))
             return
 
+        if target and target.startswith("avf:"):
+            if not shutil.which("ffmpeg"):
+                raise RuntimeError("`ffmpeg` is required to capture macOS AVFoundation audio devices.")
+            dev_idx = target.split(":", 1)[1]
+            self._start_subprocess(self._avfoundation_cmd(dev_idx), backend="avfoundation")
+            return
+
+        if sys.platform == "darwin" and target in (None, "macos-system"):
+            self._start_macos_system_audio()
+            return
+
         if shutil.which("parec"):
             self._start_subprocess(
                 [
@@ -264,7 +386,7 @@ class AudioCaptureStream:
             )
             return
 
-        if shutil.which("ffmpeg"):
+        if shutil.which("ffmpeg") and sys.platform != "darwin":
             self._start_subprocess(
                 [
                     "ffmpeg",
@@ -288,6 +410,48 @@ class AudioCaptureStream:
             return
 
         self._start_sounddevice(None)
+
+    @staticmethod
+    def _avfoundation_cmd(dev_idx: str) -> list[str]:
+        return [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-f",
+            "avfoundation",
+            "-i",
+            f":{dev_idx}",
+            "-ac",
+            str(CHANNELS),
+            "-ar",
+            str(SAMPLE_RATE),
+            "-f",
+            "s16le",
+            "-flush_packets",
+            "1",
+            "pipe:1",
+        ]
+
+    def _start_macos_system_audio(self) -> None:
+        from live_cc.macos_audio import ensure_macos_audio_helper
+
+        try:
+            helper = ensure_macos_audio_helper()
+        except RuntimeError as exc:
+            # Fallback to an installed loopback AVFoundation device (e.g., BlackHole) if present.
+            loopback = next((s for s in _list_macos_avfoundation_sources() if s.is_monitor), None)
+            if loopback is not None and shutil.which("ffmpeg"):
+                dev_idx = loopback.name.split(":", 1)[1]
+                self._start_subprocess(self._avfoundation_cmd(dev_idx), backend="avfoundation")
+                return
+            raise exc
+
+        self._start_subprocess([str(helper)], backend="macos-system")
 
     def _start_subprocess(self, cmd: list[str], backend: str) -> None:
         self.backend_name = backend

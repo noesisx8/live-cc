@@ -427,6 +427,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     try:
         app.run()
+    except KeyboardInterrupt:
+        pass
     finally:
         controller.stop()
         controller.wait_for_shutdown(timeout=3.5)
