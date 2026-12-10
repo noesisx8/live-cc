@@ -40,6 +40,10 @@ Platform setup, audio permissions, hardware acceleration, and troubleshooting ar
   ```
   Or double-click **`Live-CC.command`** in Finder (see [docs/MACOS.md](docs/MACOS.md) for permissions).
 
+## Performance Update
+
+For recent caption performance changes, model observations, and a playback checklist, see [Live caption performance update](docs/PERFORMANCE.md).
+
 ## CLI Options
 
 - `--portable`: Store `config.json`, `models/`, and `transcripts/` inside the app directory.
@@ -57,7 +61,7 @@ Platform setup, audio permissions, hardware acceleration, and troubleshooting ar
 - **First-run model download**: All audio capture and inference happen locally with no cloud APIs, but Whisper model weights are downloaded from HuggingFace Hub on first run for a given model size unless already cached and launched with `--offline`.
 - **Streaming latency & chunking trade-offs**:
   - `Translate -> EN (+ Original)` runs **two Whisper passes** on non-English speech (transcribe then translate), roughly doubling inference time compared to `Fast English CC Only`.
-  - Audio is segmented on silence pauses (`silence_ms`, default `550 ms`) and force-split at `max_utterance_s` (default `9.0 s`), so long uninterrupted speech can split mid-sentence. Interim previews re-decode the growing buffer every `interim_interval_s` (default `1.4 s`), so preview wording may change before finalizing.
+  - Audio is segmented on silence pauses (`silence_ms`, default `550 ms`) and force-split at `max_utterance_s` (default `9.0 s`), so long uninterrupted speech can split mid-sentence. The default preview interval is `1.4 s`. Pending previews can be replaced or skipped as speech continues, and their wording can change before finalizing.
   - Advanced VAD/timing parameters (`silence_ms`, `max_utterance_s`, `interim_interval_s`, `energy_threshold`, `offline_only`) are edited in `config.json` rather than exposed as GUI controls.
 - **Single-stream transcription & Whisper accuracy**: There is no speaker diarization—overlapping speakers are transcribed together without speaker labels. Background music, heavy noise, overlapping voices, accents, slang, or proper nouns can reduce accuracy or occasionally produce Whisper hallucinations (even with Silero VAD and boilerplate/repetition filtering).
 - **Platform & window-manager caveats**:
