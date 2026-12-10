@@ -1,3 +1,5 @@
+<img width="857" height="242" alt="live-cc-bannerrdme" src="https://github.com/user-attachments/assets/6b920129-abc7-4ebc-bcad-0cbc04f2cc3a" />
+
 # Live-CC
 
 Portable, 100% local real-time **speech transcription & English translation** closed-caption overlay for desktop audio (streams, calls, videos) and microphones on Linux and macOS.
